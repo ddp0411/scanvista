@@ -2,7 +2,7 @@
 import ReactECharts from "echarts-for-react";
 import { useTheme } from "next-themes";
 import { useMemo } from "react";
-import { formatValue } from "@/lib/status";
+import { channelLabel, formatValue } from "@/lib/status";
 import { tzOffsetMinutes } from "@/lib/time";
 import type { ChannelCfg, SeriesResult } from "@/lib/types";
 import { colourFor } from "./colours";
@@ -29,7 +29,7 @@ export default function TrendChart({
 
   const option = useMemo(() => {
     // Shift timestamps so the browser-local axis shows the site's wall clock.
-    const now = Date.now();
+    const now = Date.parse(data.to);
     const shift = (tzOffsetMinutes(now, tz) + new Date(now).getTimezoneOffset()) * 60000;
     const xs = data.ts.map((t) => t + shift);
     const fmtFull = (v: number) => {
@@ -47,7 +47,7 @@ export default function TrendChart({
       if (showLimits && c?.highLimit != null) marks.push({ yAxis: c.highLimit, name: `H ${c.highLimit}` });
       if (showLimits && c?.lowLimit != null) marks.push({ yAxis: c.lowLimit, name: `L ${c.lowLimit}` });
       return {
-        name: `CH${s.ch} ${c?.name ?? ""}`.trim(),
+        name: channelLabel(s.ch, c?.name),
         type: "line",
         showSymbol: false,
         connectNulls: false,
@@ -84,7 +84,7 @@ export default function TrendChart({
       backgroundColor: "transparent",
       textStyle: { color: text, fontFamily: "ui-sans-serif, system-ui, Segoe UI, sans-serif" },
       grid: { left: 56, right: 24, top: 36, bottom: 76 },
-      legend: { type: "scroll", top: 0, textStyle: { color: text } },
+      legend: { type: "scroll", top: 0, left: 8, width: "80%", textStyle: { color: text } },
       tooltip: {
         trigger: "axis",
         axisPointer: { type: "line" },
@@ -136,7 +136,7 @@ export default function TrendChart({
       ],
       toolbox: {
         right: 8,
-        top: 24,
+        top: 0,
         feature: { dataZoom: { yAxisIndex: "none" }, restore: {}, saveAsImage: { name: "scanvista-trend" } },
         iconStyle: { borderColor: text },
       },

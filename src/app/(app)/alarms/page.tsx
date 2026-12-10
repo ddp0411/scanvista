@@ -4,7 +4,9 @@ import { useSearchParams } from "next/navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCheck, Download } from "lucide-react";
 import { toast } from "sonner";
+import { channelLabel } from "@/lib/status";
 import { PageHeader } from "@/components/common/page-header";
+import { useNow } from "@/components/common/use-now";
 import { AlarmTypeBadge } from "@/components/devices/status-badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -28,6 +30,7 @@ function AlarmsInner() {
   const [ackFor, setAckFor] = useState<AlarmListRow | null>(null);
   const [note, setNote] = useState("");
   const canAck = useCan("operator");
+  const now = useNow(10_000);
   const qc = useQueryClient();
   const { data: devices } = useDevices();
 
@@ -116,7 +119,7 @@ function AlarmsInner() {
                 <TableCell><AlarmTypeBadge type={a.type} code={a.faultCode} /></TableCell>
                 <TableCell>
                   <div className="font-medium">{a.deviceName}</div>
-                  <div className="text-xs text-muted-foreground">{a.chNo ? `CH${a.chNo} ${a.chName ?? ""}` : a.siteName}</div>
+                  <div className="text-xs text-muted-foreground">{a.chNo ? channelLabel(a.chNo, a.chName) : a.siteName}</div>
                 </TableCell>
                 <TableCell className="text-xs whitespace-nowrap tabular">{formatDateTime(a.startedAt, a.timezone)}</TableCell>
                 <TableCell className="text-xs whitespace-nowrap tabular">
@@ -126,7 +129,7 @@ function AlarmsInner() {
                       <div className="text-muted-foreground">{formatDuration(new Date(a.endedAt).getTime() - new Date(a.startedAt).getTime())}</div>
                     </>
                   ) : (
-                    <span className="font-semibold text-alarm">Active · {formatDuration(Date.now() - new Date(a.startedAt).getTime())}</span>
+                    <span className="font-semibold text-alarm">Active · {formatDuration(now - new Date(a.startedAt).getTime())}</span>
                   )}
                 </TableCell>
                 <TableCell className="text-right tabular">{a.peakValue != null ? `${formatValue(a.peakValue, 1)} ${a.unit ?? ""}` : "—"}</TableCell>
@@ -161,7 +164,7 @@ function AlarmsInner() {
           </DialogHeader>
           {ackFor && (
             <p className="text-sm">
-              {ackFor.type} on {ackFor.deviceName} {ackFor.chNo ? `CH${ackFor.chNo} ${ackFor.chName ?? ""}` : ""} since{" "}
+              {ackFor.type} on {ackFor.deviceName} {ackFor.chNo ? channelLabel(ackFor.chNo, ackFor.chName) : ""} since{" "}
               {formatDateTime(ackFor.startedAt, ackFor.timezone)}
             </p>
           )}

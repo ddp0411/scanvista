@@ -28,6 +28,8 @@ export async function api<T = unknown>(path: string, init?: RequestInit & { json
       /* not json */
     }
     if (res.status === 401 && typeof window !== "undefined" && !path.startsWith("/api/auth")) {
+      // Session expired: full reload to the login page.
+      // eslint-disable-next-line @next/next/no-location-assign-relative-destination
       window.location.href = `/login?next=${encodeURIComponent(window.location.pathname)}`;
     }
     throw new ApiClientError(res.status, code, message);

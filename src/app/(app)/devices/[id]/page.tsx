@@ -1,4 +1,5 @@
 "use client";
+import { channelLabel } from "@/lib/status";
 import { use } from "react";
 import Link from "next/link";
 import { Bell, PlayCircle, Thermometer } from "lucide-react";
@@ -13,14 +14,13 @@ import { ago, formatDateTime } from "@/lib/time";
 
 export default function LivePage({ params }: PageProps<"/devices/[id]">) {
   const { id } = use(params);
-  const { data, error, isLoading } = useLatest(id);
+  const { data, error, isLoading, dataUpdatedAt } = useLatest(id);
   const now = useNow(1000);
   if (error) return <p className="text-sm text-alarm">{(error as Error).message}</p>;
   if (isLoading || !data) return <Skeleton className="h-96" />;
   const { device, reading, alarms } = data;
-  const skew = new Date(data.serverTime).getTime() - Date.now();
+  const skew = new Date(data.serverTime).getTime() - dataUpdatedAt;
   const tz = device.timezone;
-  const chName = (n: number | null) => (n == null ? "" : (data.channels.find((c) => c.chNo === n)?.name ?? `CH${n}`));
 
   return (
     <div>
@@ -61,7 +61,7 @@ export default function LivePage({ params }: PageProps<"/devices/[id]">) {
             {alarms.slice(0, 4).map((a) => (
               <span key={a.id} className="flex items-center gap-1">
                 <AlarmTypeBadge type={a.type} code={a.faultCode} />
-                <span className="text-xs">{a.chNo ? `CH${a.chNo} ${chName(a.chNo)}` : ""}</span>
+                <span className="text-xs">{a.chNo ? channelLabel(a.chNo, data.channels.find((c) => c.chNo === a.chNo)?.name) : ""}</span>
               </span>
             ))}
             {alarms.length > 4 && <span className="text-xs">+{alarms.length - 4} more</span>}

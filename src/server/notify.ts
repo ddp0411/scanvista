@@ -2,6 +2,7 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { db } from "@/db/client";
 import { alarms, channels, devices, memberships, notificationPrefs, sites, user } from "@/db/schema";
+import { channelLabel } from "@/lib/status";
 import { formatDateTime, formatDuration } from "@/lib/time";
 import { enqueueEmail } from "./email/outbox";
 import { alarmEmail } from "./email/templates";
@@ -42,7 +43,7 @@ export async function notifyAlarm(alarmId: string, event: "open" | "close"): Pro
       .from(channels)
       .where(and(eq(channels.deviceId, device.id), eq(channels.chNo, alarm.chNo)))
       .limit(1);
-    chLabel = `CH${alarm.chNo}${c ? " " + c.name : ""}`;
+    chLabel = channelLabel(alarm.chNo, c?.name);
     unit = c?.unit ?? "";
   }
   const tz = site.timezone;

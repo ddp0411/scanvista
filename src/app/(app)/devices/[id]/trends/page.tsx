@@ -20,7 +20,7 @@ import { useSeries } from "@/hooks/use-series";
 import { api, qs } from "@/lib/api";
 import { formatValue } from "@/lib/status";
 import { formatDateTime, toLocalInput, zonedLocalToUtc } from "@/lib/time";
-import type { RunRow } from "@/lib/types";
+import type { DeviceLatest, RunRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const TrendChart = dynamic(() => import("@/components/charts/trend-chart"), {
@@ -48,36 +48,35 @@ const BUCKET_LABEL: Record<string, string> = {
 
 export default function TrendsPage({ params }: PageProps<"/devices/[id]/trends">) {
   const { id } = use(params);
+  const { data: latest } = useLatest(id);
+  if (!latest) return <Skeleton className="h-[480px]" />;
+  return <TrendsView id={id} latest={latest} />;
+}
+
+function TrendsView({ id, latest }: { id: string; latest: DeviceLatest }) {
   const sp = useSearchParams();
   const router = useRouter();
-  const { data: latest } = useLatest(id);
-  const tz = latest?.device.timezone ?? "Asia/Kolkata";
-  const channels = latest?.channels ?? [];
+  const tz = latest.device.timezone;
+  const channels = latest.channels;
 
   const runId = sp.get("run");
   const [preset, setPreset] = useState<PresetKey>(runId ? "run" : sp.get("from") ? "custom" : "8h");
-  const [selected, setSelected] = useState<number[] | null>(
-    sp.get("ch") ? sp.get("ch")!.split(",").map(Number).filter((n) => n >= 1 && n <= 24) : null,
+  const [selected, setSelected] = useState<number[]>(() =>
+    sp.get("ch")
+      ? sp.get("ch")!.split(",").map(Number).filter((n) => n >= 1 && n <= 24)
+      : channels.filter((c) => c.enabled).map((c) => c.chNo),
   );
-  const [customFrom, setCustomFrom] = useState<string>("");
-  const [customTo, setCustomTo] = useState<string>("");
+  const [customFrom, setCustomFrom] = useState<string>(() => {
+    const f = sp.get("from");
+    return toLocalInput(f ? new Date(f) : Date.now() - 24 * 3600_000, tz);
+  });
+  const [customTo, setCustomTo] = useState<string>(() => {
+    const t = sp.get("to");
+    return toLocalInput(t ? new Date(t) : Date.now(), tz);
+  });
   const [showAmbient, setShowAmbient] = useState(false);
   const [showLimits, setShowLimits] = useState(true);
   const [tick, setTick] = useState(() => Date.now());
-
-  // default channel selection: all enabled
-  useEffect(() => {
-    if (selected == null && channels.length) setSelected(channels.filter((c) => c.enabled).map((c) => c.chNo));
-  }, [channels, selected]);
-
-  // initialise custom inputs once tz is known
-  useEffect(() => {
-    if (!latest || customFrom) return;
-    const f = sp.get("from");
-    const t = sp.get("to");
-    setCustomFrom(toLocalInput(f ? new Date(f) : Date.now() - 24 * 3600_000, tz));
-    setCustomTo(toLocalInput(t ? new Date(t) : Date.now(), tz));
-  }, [latest, tz, customFrom, sp]);
 
   // relative presets roll forward every 30 s
   useEffect(() => {
@@ -111,7 +110,7 @@ export default function TrendsPage({ params }: PageProps<"/devices/[id]/trends">
     return [new Date(end - p.ms), new Date(end)];
   }, [preset, run, customFrom, customTo, tz, tick]);
 
-  const chs = selected ?? [];
+  const chs = selected;
   const live = preset !== "custom" && !(preset === "run" && run?.endedAt);
   const { data, isFetching, error } = useSeries(id, from, to, chs, live);
 
@@ -123,7 +122,7 @@ export default function TrendsPage({ params }: PageProps<"/devices/[id]/trends">
   return (
     <div>
       <PageHeader
-        title={`Trends · ${latest?.device.name ?? ""}`}
+        title={`Trends · ${latest.device.name}`}
         sub={
           from && to
             ? `${formatDateTime(from, tz)} – ${formatDateTime(to, tz)} (${tz})${data ? ` · ${BUCKET_LABEL[data.bucket] ?? data.bucket}` : ""}`

@@ -71,3 +71,10 @@ export function formatValue(value: number | null | undefined, decimals: number):
   if (value == null || !Number.isFinite(value)) return "—";
   return value.toFixed(Math.max(0, Math.min(6, decimals)));
 }
+
+/** "CH05 Furnace Top", or just "CH05" when the channel still has its default name. */
+export function channelLabel(chNo: number, name?: string | null): string {
+  const code = `CH${String(chNo).padStart(2, "0")}`;
+  if (!name || /^CH0?\d{1,2}$/i.test(name.trim())) return code;
+  return `${code} ${name}`;
+}

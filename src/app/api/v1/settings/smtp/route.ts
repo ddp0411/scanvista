@@ -1,6 +1,6 @@
-import { eq } from "drizzle-orm";
+import { and, desc, eq, isNotNull, or, isNull, sql as dsql } from "drizzle-orm";
 import { db } from "@/db/client";
-import { smtpSettings } from "@/db/schema";
+import { emailOutbox, smtpSettings } from "@/db/schema";
 import { smtpBody } from "@/lib/schemas";
 import { audit } from "@/server/audit";
 import { requireRole } from "@/server/authz";
@@ -18,7 +18,20 @@ function publicView(s: typeof smtpSettings.$inferSelect | undefined) {
 export const GET = handler(async (req: Request) => {
   const ctx = await requireRole("admin", req);
   const [s] = await db.select().from(smtpSettings).where(eq(smtpSettings.orgId, ctx.orgId)).limit(1);
-  return ok({ smtp: publicView(s) });
+  const orgMail = or(eq(emailOutbox.orgId, ctx.orgId), isNull(emailOutbox.orgId));
+  const counts = await db
+    .select({ status: emailOutbox.status, n: dsql<number>`count(*)::int` })
+    .from(emailOutbox)
+    .where(orgMail)
+    .groupBy(emailOutbox.status);
+  const [last] = await db
+    .select({ lastError: emailOutbox.lastError, at: emailOutbox.nextAttemptAt })
+    .from(emailOutbox)
+    .where(and(orgMail, eq(emailOutbox.status, "queued"), isNotNull(emailOutbox.lastError)))
+    .orderBy(desc(emailOutbox.createdAt))
+    .limit(1);
+  const n = (st: string) => counts.find((c) => c.status === st)?.n ?? 0;
+  return ok({ smtp: publicView(s), queue: { queued: n("queued"), sent: n("sent"), failed: n("failed"), lastError: last?.lastError ?? null } });
 });
 
 export const PUT = handler(async (req: Request) => {

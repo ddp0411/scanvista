@@ -1,5 +1,5 @@
 "use client";
-import { use, useEffect, useMemo, useState } from "react";
+import { use, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import { Download, FileSpreadsheet, FileText } from "lucide-react";
@@ -13,38 +13,43 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useLatest } from "@/hooks/use-latest";
 import { api, qs } from "@/lib/api";
 import { addDaysISO, formatDateTime, localDateISO, toLocalInput, zonedLocalToUtc } from "@/lib/time";
-import type { RunRow } from "@/lib/types";
+import type { DeviceLatest, RunRow } from "@/lib/types";
+import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 
 const XLSX_LIMIT = 1_048_566;
 
 export default function ExportPage({ params }: PageProps<"/devices/[id]/export">) {
   const { id } = use(params);
-  const sp = useSearchParams();
   const { data: latest } = useLatest(id);
-  const tz = latest?.device.timezone ?? "Asia/Kolkata";
-  const channels = useMemo(() => latest?.channels ?? [], [latest]);
+  if (!latest) return <Skeleton className="h-96" />;
+  return <ExportForm id={id} latest={latest} />;
+}
 
-  const [from, setFrom] = useState("");
-  const [to, setTo] = useState("");
-  const [chs, setChs] = useState<number[] | null>(
-    sp.get("ch") ? sp.get("ch")!.split(",").map(Number).filter((n) => n >= 1 && n <= 24) : null,
+function ExportForm({ id, latest }: { id: string; latest: DeviceLatest }) {
+  const sp = useSearchParams();
+  const tz = latest.device.timezone;
+  const channels = latest.channels;
+  const [mountedAt] = useState(() => Date.now());
+
+  const [from, setFrom] = useState(() => {
+    const f = sp.get("from");
+    const today = localDateISO(new Date(), tz);
+    return toLocalInput(f ? new Date(f) : zonedLocalToUtc(`${today}T00:00`, tz), tz);
+  });
+  const [to, setTo] = useState(() => {
+    const t = sp.get("to");
+    return toLocalInput(t ? new Date(t) : Date.now(), tz);
+  });
+  const [chs, setChs] = useState<number[]>(() =>
+    sp.get("ch")
+      ? sp.get("ch")!.split(",").map(Number).filter((n) => n >= 1 && n <= 24)
+      : channels.filter((c) => c.enabled).map((c) => c.chNo),
   );
   const [interval, setIv] = useState<"raw" | "1m" | "5m" | "1h">("raw");
   const [format, setFormat] = useState<"csv" | "xlsx">((sp.get("format") as "csv" | "xlsx") ?? "xlsx");
   const [runId, setRunId] = useState<string | null>(sp.get("run"));
 
-  useEffect(() => {
-    if (!latest || from) return;
-    const f = sp.get("from");
-    const t = sp.get("to");
-    const today = localDateISO(new Date(), tz);
-    setFrom(toLocalInput(f ? new Date(f) : zonedLocalToUtc(`${today}T00:00`, tz), tz));
-    setTo(toLocalInput(t ? new Date(t) : Date.now(), tz));
-  }, [latest, tz, from, sp]);
-  useEffect(() => {
-    if (chs == null && channels.length) setChs(channels.filter((c) => c.enabled).map((c) => c.chNo));
-  }, [channels, chs]);
 
   const { data: runs } = useQuery({
     queryKey: ["runs", id],
@@ -53,7 +58,7 @@ export default function ExportPage({ params }: PageProps<"/devices/[id]/export">
   const run = runs?.find((r) => r.id === runId) ?? null;
 
   const range = useMemo(() => {
-    if (run) return { from: new Date(run.startedAt), to: run.endedAt ? new Date(run.endedAt) : new Date() };
+    if (run) return { from: new Date(run.startedAt), to: run.endedAt ? new Date(run.endedAt) : new Date(mountedAt) };
     try {
       if (!from || !to) return null;
       const f = zonedLocalToUtc(from, tz);
@@ -62,16 +67,16 @@ export default function ExportPage({ params }: PageProps<"/devices/[id]/export">
     } catch {
       return null;
     }
-  }, [from, to, tz, run]);
+  }, [from, to, tz, run, mountedAt]);
 
   const params_ = range
-    ? { from: range.from.toISOString(), to: range.to.toISOString(), ch: chs ?? [], interval, run: run?.id }
+    ? { from: range.from.toISOString(), to: range.to.toISOString(), ch: chs, interval, run: run?.id }
     : null;
 
   const { data: est, isFetching: estimating } = useQuery({
     queryKey: ["estimate", id, params_],
     queryFn: () => api<{ rows: number }>(`/api/v1/devices/${id}/export${qs({ ...params_!, estimate: 1 })}`),
-    enabled: !!params_ && (chs?.length ?? 0) > 0,
+    enabled: !!params_ && chs.length > 0,
   });
   const tooMany = format === "xlsx" && (est?.rows ?? 0) > XLSX_LIMIT;
   const href = params_ ? `/api/v1/devices/${id}/export${qs({ ...params_, format })}` : "#";
@@ -86,7 +91,7 @@ export default function ExportPage({ params }: PageProps<"/devices/[id]/export">
 
   return (
     <div>
-      <PageHeader title={`Download · ${latest?.device.name ?? ""}`} sub={`Times are in ${tz}. Same layout as the logger's Excel file.`} />
+      <PageHeader title={`Download · ${latest.device.name}`} sub={`Times are in ${tz}. Same layout as the logger's Excel file.`} />
       <div className="grid gap-3 lg:grid-cols-3">
         <Card className="lg:col-span-2">
           <CardHeader>
@@ -132,7 +137,7 @@ export default function ExportPage({ params }: PageProps<"/devices/[id]/export">
             )}
             <div>
               <Label className="mb-2 block text-xs">Channels</Label>
-              <ChannelPicker channels={channels} selected={chs ?? []} onChange={setChs} />
+              <ChannelPicker channels={channels} selected={chs} onChange={setChs} />
             </div>
           </CardContent>
         </Card>
@@ -175,7 +180,7 @@ export default function ExportPage({ params }: PageProps<"/devices/[id]/export">
             <div className="rounded-md bg-muted/60 p-3 text-sm" data-testid="row-estimate">
               {!params_ ? (
                 <span className="text-alarm">Pick a valid date range.</span>
-              ) : !chs?.length ? (
+              ) : !chs.length ? (
                 <span className="text-alarm">Pick at least one channel.</span>
               ) : estimating && !est ? (
                 "Counting rows…"
@@ -190,12 +195,12 @@ export default function ExportPage({ params }: PageProps<"/devices/[id]/export">
                 </p>
               )}
             </div>
-            <Button asChild disabled={!params_ || !chs?.length || tooMany} size="lg">
+            <Button asChild disabled={!params_ || !chs.length || tooMany} size="lg">
               <a
                 href={href}
-                aria-disabled={!params_ || !chs?.length || tooMany}
+                aria-disabled={!params_ || !chs.length || tooMany}
                 onClick={(e) => {
-                  if (!params_ || !chs?.length || tooMany) e.preventDefault();
+                  if (!params_ || !chs.length || tooMany) e.preventDefault();
                 }}
                 data-testid="download"
               >
