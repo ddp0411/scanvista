@@ -7,6 +7,11 @@ Reads all 24 channel PVs (plus ambient) from a Masibus 85XX+ scanner through a
 USB-to-RS485 converter, shows them live, logs them to a daily CSV file and can
 forward every reading to another platform (HTTP POST and/or a local JSON API).
 
+ScanVista upload (v2): every reading also goes into a disk queue (SQLite "outbox")
+and a background thread uploads it in gzip batches to the ScanVista platform, with
+retries, so nothing is lost when the network or the server is down. Channel names,
+units, decimals and on/off are pulled from the platform every 10 minutes.
+
 Register map used (from the 85XX+ user manual, Issue 17, section 10.3):
   * Input registers 30001-30024  : Channel 1-24 PV, 16-bit integer (no decimal point)
   * Input register  30025        : Ambient PV
@@ -25,18 +30,26 @@ Usage:
   python masibus_logger.py --detect     -> only search for the scanner's settings
   python masibus_logger.py --channels 16 -> set a 16-channel model (saved in config)
   python masibus_logger.py --export-xlsx logs/scanner_2026-12-10.csv  -> Excel file
+  python masibus_logger.py --check-platform   -> test platform_url + platform_api_key
+  python masibus_logger.py --upload-csv logs/scanner_2026-12-*.csv  -> send old CSV logs
 """
 
 import argparse
 import csv
+import glob
+import gzip
 import json
 import math
 import os
 import queue
+import re
+import socket
+import sqlite3
 import struct
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -50,6 +63,7 @@ except ImportError:  # pragma: no cover
 
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 CONFIG_PATH = os.path.join(APP_DIR, "logger_config.json")
+LOGGER_VERSION = "2.0.0"
 NUM_CH = 24          # max channels supported by the register map
 CHANNEL_COUNTS = [16, 24]
 
@@ -97,13 +111,29 @@ DEFAULT_CONFIG = {
     # If > 0, the logger serves the latest reading at http://<this-pc>:<port>/api/latest
     "api_server_port": 0,
     "device_name": "Masibus-85XX-Scanner",
+    # ---- ScanVista platform ----
+    # Address of the ScanVista app, e.g. "http://localhost:3000" (empty = upload off)
+    "platform_url": "",
+    # Device API key from ScanVista: Settings > Devices > API keys (starts with sv_live_)
+    "platform_api_key": "",
+    "upload_enabled": True,
+    "upload_batch_size": 200,
+    # Disk queue of readings not yet uploaded. Readings older than outbox_max_days are dropped.
+    "outbox_path": "outbox.sqlite3",
+    "outbox_max_days": 30,
+    # Pull channel names/units/decimals/enabled from the platform every config_sync_interval_s
+    "config_sync": True,
+    "config_sync_interval_s": 600,
+    # Optional extra platforms that get the same data: [{"url": "...", "api_key": "..."}]
+    "extra_platforms": [],
 }
 
 
 # --------------------------------------------------------------------------
 # Config
 # --------------------------------------------------------------------------
-def load_config(path=CONFIG_PATH):
+def load_config(path=None):
+    path = path or CONFIG_PATH
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
@@ -117,7 +147,8 @@ def load_config(path=CONFIG_PATH):
     return cfg
 
 
-def save_config(cfg, path=CONFIG_PATH):
+def save_config(cfg, path=None):
+    path = path or CONFIG_PATH
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2, ensure_ascii=False)
 
@@ -294,7 +325,8 @@ class Scanner:
                 "value": value, "status": status, "raw": raw,
                 "enabled": ch_cfg.get("enabled", True),
             })
-        return {"time": datetime.now(), "channels": channels, "ambient": ambient}
+        # Local time *with* the UTC offset, e.g. 2026-12-10T10:15:05+05:30
+        return {"time": now_local(), "channels": channels, "ambient": ambient}
 
 
 # --------------------------------------------------------------------------
@@ -347,23 +379,50 @@ class CsvLogger:
         self.folder = folder if os.path.isabs(folder) else os.path.join(APP_DIR, folder)
         os.makedirs(self.folder, exist_ok=True)
         self.current_path = None
+        self._headers = {}  # path -> header row of that file (cache)
 
-    def path_for(self, t):
-        return os.path.join(self.folder, f"scanner_{t:%Y-%m-%d}.csv")
+    def header_for(self, chans):
+        hdr = ["Date", "Time"] + [f"{c['name']} ({c['unit']})" if c["unit"] else c["name"]
+                                  for c in chans]
+        if self.cfg.get("read_ambient", True):
+            hdr.append("Ambient")
+        return hdr
+
+    def _file_header(self, path):
+        if path not in self._headers:
+            try:
+                with open(path, newline="", encoding="utf-8-sig") as f:
+                    self._headers[path] = next(csv.reader(f), None)
+            except FileNotFoundError:
+                self._headers[path] = None
+        return self._headers[path]
+
+    def path_for(self, t, header=None):
+        """Daily file. If the columns changed during the day (channel renamed or switched
+        on/off), a new file scanner_<date>_2.csv, _3.csv ... is started instead of mixing
+        two layouts in one file."""
+        base = os.path.join(self.folder, f"scanner_{t:%Y-%m-%d}")
+        n = 1
+        while True:
+            path = base + (".csv" if n == 1 else f"_{n}.csv")
+            if header is None:
+                return path
+            existing = self._file_header(path)
+            if existing is None or existing == header:
+                return path
+            n += 1
 
     def write(self, reading):
         t = reading["time"]
-        path = self.path_for(t)
-        new = not os.path.exists(path)
         chans = [c for c in reading["channels"] if c["enabled"]]
+        hdr = self.header_for(chans)
+        path = self.path_for(t, hdr)
+        new = not os.path.exists(path)
         with open(path, "a", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
             if new:
-                hdr = ["Date", "Time"] + [f"{c['name']} ({c['unit']})" if c["unit"] else c["name"]
-                                          for c in chans]
-                if self.cfg.get("read_ambient", True):
-                    hdr.append("Ambient")
                 w.writerow(hdr)
+                self._headers[path] = hdr
             row = [t.strftime("%Y-%m-%d"), t.strftime("%H:%M:%S")]
             row += [c["value"] if c["status"] == "OK" else c["status"] for c in chans]
             if self.cfg.get("read_ambient", True):
@@ -451,6 +510,591 @@ def start_api_server(port, log):
     return srv
 
 
+# --------------------------------------------------------------------------
+# ScanVista platform: disk outbox, batched uploader, config sync, CSV backfill
+# (Python standard library only)
+# --------------------------------------------------------------------------
+V1_STATUSES = ("OK", "OPEN", "OVER", "UNDER", "SKIP", "BAD", "DISABLED")
+
+
+def now_local():
+    """Current local time with the UTC offset attached (DST-aware)."""
+    return datetime.now().astimezone()
+
+
+def iso_offset(t):
+    if t.tzinfo is None:
+        t = t.astimezone()
+    return t.isoformat(timespec="seconds")
+
+
+def _finite(v):
+    return v is not None and isinstance(v, (int, float)) and math.isfinite(v)
+
+
+def reading_to_v1(reading):
+    """One reading in the platform's schema-1 format. Every channel up to the model's
+    channel count is sent; switched-off channels as DISABLED. Value is null unless OK."""
+    chans = []
+    for c in reading["channels"]:
+        if not c.get("enabled", True):
+            chans.append({"ch": c["ch"], "value": None, "status": "DISABLED"})
+            continue
+        st = c.get("status") or "BAD"
+        if st not in V1_STATUSES:
+            st = "BAD"  # e.g. RESERVED
+        v = c.get("value")
+        if st == "OK" and not _finite(v):
+            st = "BAD"
+        chans.append({"ch": c["ch"], "value": float(v) if st == "OK" else None, "status": st})
+    amb = reading.get("ambient")
+    return {"ts": iso_offset(reading["time"]), "ambient": float(amb) if _finite(amb) else None,
+            "channels": chans}
+
+
+def base_url(url):
+    url = (url or "").strip().rstrip("/")
+    for suffix in ("/api/v1/ingest", "/api/v1"):
+        if url.endswith(suffix):
+            url = url[: -len(suffix)]
+    return url
+
+
+def platform_targets(cfg):
+    """[{"name", "url", "api_key"}] for the main platform and any extra_platforms."""
+    out = []
+    if not cfg.get("upload_enabled", True):
+        return out
+    if cfg.get("platform_url") and cfg.get("platform_api_key"):
+        out.append({"name": "main", "url": base_url(cfg["platform_url"]),
+                    "api_key": str(cfg["platform_api_key"]).strip()})
+    for i, t in enumerate(cfg.get("extra_platforms") or []):
+        if isinstance(t, dict) and t.get("url") and t.get("api_key"):
+            out.append({"name": f"extra{i + 1}", "url": base_url(t["url"]),
+                        "api_key": str(t["api_key"]).strip()})
+    return out
+
+
+class Outbox:
+    """Readings waiting to be uploaded, kept in a SQLite file so they survive restarts
+    and power cuts. One row per (target platform, timestamp); duplicates are ignored."""
+
+    def __init__(self, path):
+        self.path = os.path.abspath(path)
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(self.path, timeout=30, check_same_thread=False,
+                                  isolation_level=None)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS outbox (target TEXT NOT NULL, ts TEXT NOT NULL, "
+                        "epoch REAL NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (target, ts))")
+        self.db.execute("CREATE INDEX IF NOT EXISTS outbox_order ON outbox (target, epoch)")
+
+    def _tx(self, fn):
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                n = fn(self.db)
+                self.db.execute("COMMIT")
+                return n
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+
+    def add_many(self, payloads, targets):
+        """Queue readings for every target. Returns how many rows were new."""
+        rows = []
+        for p in payloads:
+            epoch = datetime.fromisoformat(p["ts"]).timestamp()
+            body = json.dumps(p, separators=(",", ":"), ensure_ascii=False)
+            rows += [(t, p["ts"], epoch, body) for t in targets]
+        if not rows:
+            return 0
+
+        def ins(db):
+            before = db.total_changes
+            db.executemany("INSERT OR IGNORE INTO outbox VALUES (?, ?, ?, ?)", rows)
+            return db.total_changes - before
+        return self._tx(ins)
+
+    def add(self, payload, targets):
+        return self.add_many([payload], targets)
+
+    def peek(self, target, limit):
+        """Oldest readings first: [(ts, payload_json)]."""
+        with self.lock:
+            return self.db.execute("SELECT ts, payload FROM outbox WHERE target = ? "
+                                   "ORDER BY epoch LIMIT ?", (target, int(limit))).fetchall()
+
+    def delete(self, target, ts_list):
+        return self._tx(lambda db: db.executemany(
+            "DELETE FROM outbox WHERE target = ? AND ts = ?", [(target, ts) for ts in ts_list]).rowcount)
+
+    def count(self, target=None):
+        with self.lock:
+            if target is None:
+                return self.db.execute("SELECT count(*) FROM outbox").fetchone()[0]
+            return self.db.execute("SELECT count(*) FROM outbox WHERE target = ?",
+                                   (target,)).fetchone()[0]
+
+    def counts(self):
+        with self.lock:
+            return dict(self.db.execute("SELECT target, count(*) FROM outbox GROUP BY target"))
+
+    def trim(self, max_days):
+        """Drop readings older than max_days. Returns how many were dropped."""
+        cutoff = time.time() - float(max_days) * 86400
+        return self._tx(lambda db: db.execute("DELETE FROM outbox WHERE epoch < ?",
+                                              (cutoff,)).rowcount)
+
+    def close(self):
+        with self.lock:
+            self.db.close()
+
+
+class Uploader(threading.Thread):
+    """Uploads queued readings for one platform in gzip batches.
+    200 -> delete from queue; network/5xx -> retry with backoff 2 s, 4 s ... 5 min;
+    400 -> batch saved in rejected/ and dropped; 401/403 -> stop ("API key rejected");
+    413 -> halve the batch size; 429 -> wait Retry-After."""
+
+    MIN_BACKOFF = 2.0
+    MAX_BACKOFF = 300.0
+
+    def __init__(self, cfg, target, outbox, log, opener=None):
+        super().__init__(daemon=True)
+        self.cfg, self.target, self.outbox, self.log = cfg, target, outbox, log
+        self.key = target["name"]
+        try:
+            batch = int(cfg.get("upload_batch_size", 200))
+        except (TypeError, ValueError):
+            batch = 200
+        self.batch = max(1, min(500, batch))
+        self.backoff = 0.0
+        self.state = "waiting"  # waiting | ok | offline | error | key_rejected
+        self.last_ok = None
+        self.last_error = None
+        self.wake = threading.Event()
+        self.stop_event = threading.Event()
+        self.rejected_dir = os.path.join(os.path.dirname(outbox.path), "rejected")
+        self._open = opener or urllib.request.urlopen
+
+    # -- one HTTP request --
+    def post(self, readings):
+        body = json.dumps({
+            "schema": 1,
+            "logger": {"version": LOGGER_VERSION, "hostname": socket.gethostname()[:100]},
+            "device": {"channel_count": channel_count(self.cfg),
+                       "slave_id": int(self.cfg.get("slave_id", 1))},
+            "readings": readings,
+        }, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            self.target["url"] + "/api/v1/ingest", data=gzip.compress(body), method="POST",
+            headers={"Content-Type": "application/json", "Content-Encoding": "gzip",
+                     "Authorization": "Bearer " + self.target["api_key"],
+                     "User-Agent": f"masibus-logger/{LOGGER_VERSION}"})
+        try:
+            with self._open(req, timeout=30) as r:
+                return r.status, r.read().decode("utf-8", "replace"), {}
+        except urllib.error.HTTPError as e:
+            try:
+                text = e.read().decode("utf-8", "replace")
+            except Exception:
+                text = ""
+            finally:
+                e.close()
+            return e.code, text, dict(e.headers or {})
+
+    def _fail(self, state, message):
+        self.backoff = min(self.MAX_BACKOFF, max(self.MIN_BACKOFF, self.backoff * 2))
+        if message != self.last_error:
+            self.log(f"Upload to {self.target['url']}: {message} - will retry")
+        self.state, self.last_error = state, message
+        return "retry", self.backoff
+
+    def _reject(self, rows, code, text):
+        os.makedirs(self.rejected_dir, exist_ok=True)
+        name = f"rejected_{datetime.now():%Y%m%d_%H%M%S}_{self.key}.json"
+        path = os.path.join(self.rejected_dir, name)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"status": code, "response": text[:2000],
+                       "readings": [json.loads(p) for _, p in rows]}, f, ensure_ascii=False)
+        self.outbox.delete(self.key, [ts for ts, _ in rows])
+        self.log(f"Platform refused {len(rows)} reading(s) (HTTP {code}); saved to {path}")
+
+    def upload_once(self):
+        """Send one batch. Returns (result, wait_seconds); result is
+        'empty' | 'sent' | 'retry' | 'stopped'."""
+        if self.state == "key_rejected":
+            return "stopped", 0
+        rows = self.outbox.peek(self.key, self.batch)
+        if not rows:
+            if self.state == "waiting" and self.last_ok is None:
+                self.state = "ok"
+            return "empty", 0
+        readings = [json.loads(p) for _, p in rows]
+        try:
+            code, text, headers = self.post(readings)
+        except Exception as e:  # no network, refused, DNS, timeout
+            reason = getattr(e, "reason", None) or e
+            return self._fail("offline", f"offline ({reason})")
+        if code == 200:
+            self.outbox.delete(self.key, [ts for ts, _ in rows])
+            if self.last_error:
+                self.log(f"Upload to {self.target['url']} working again")
+            self.state, self.last_error, self.backoff = "ok", None, 0.0
+            self.last_ok = now_local()
+            return "sent", 0
+        if code in (401, 403):
+            self.state = "key_rejected"
+            self.last_error = "API key rejected"
+            self.log(f"Upload to {self.target['url']} stopped: API key rejected (HTTP {code}). "
+                     "Check platform_api_key in logger_config.json and restart the logger.")
+            return "stopped", 0
+        if code == 413 and self.batch > 1:
+            self.batch = max(1, self.batch // 2)
+            self.log(f"Batch too large for the platform; batch size now {self.batch}")
+            return "retry", 0
+        if code in (400, 413, 422):
+            self._reject(rows, code, text)
+            return "sent", 0
+        if code == 429:
+            try:
+                wait = float(headers.get("Retry-After") or headers.get("retry-after") or 30)
+            except ValueError:
+                wait = 30.0
+            self.state = "ok" if self.last_ok else self.state
+            return "retry", max(1.0, min(wait, self.MAX_BACKOFF))
+        return self._fail("error", f"server error {code}")
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                result, wait = self.upload_once()
+            except Exception as e:  # e.g. disk problem; never kill the thread
+                result, wait = self._fail("error", f"error: {e}")
+            if result == "stopped":
+                return
+            if result == "sent":
+                continue
+            if result == "empty":
+                self.wake.wait(2)
+                self.wake.clear()
+                continue
+            self.stop_event.wait(wait)
+
+    def stop(self):
+        self.stop_event.set()
+        self.wake.set()
+
+    def status_text(self, queued):
+        if self.state == "key_rejected":
+            return "API key rejected"
+        if self.state in ("offline", "error"):
+            word = "offline" if self.state == "offline" else self.last_error
+            return f"{word}, {queued:,} queued"
+        if self.last_ok:
+            return f"✓ uploaded {self.last_ok:%H:%M:%S} | queued {queued:,}"
+        if self.state == "ok":
+            return f"waiting for data | queued {queued:,}"
+        return f"connecting... | queued {queued:,}"
+
+
+def apply_remote_config(cfg, remote):
+    """Copy channel name/unit/decimals/enabled from the platform's device config into cfg.
+    Returns a list of what changed (empty if nothing)."""
+    changes = []
+    for rc in remote.get("channels") or []:
+        try:
+            i = int(rc.get("ch", 0)) - 1
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= i < NUM_CH:
+            continue
+        local = cfg["channels"][i]
+        new = {}
+        if isinstance(rc.get("name"), str) and rc["name"].strip():
+            new["name"] = rc["name"].strip()[:60]
+        if isinstance(rc.get("unit"), str):
+            new["unit"] = rc["unit"][:16]
+        if isinstance(rc.get("decimals"), int) and not isinstance(rc.get("decimals"), bool):
+            new["decimals"] = max(0, min(6, rc["decimals"]))
+        if isinstance(rc.get("enabled"), bool):
+            new["enabled"] = rc["enabled"]
+        for k, v in new.items():
+            if local.get(k) != v:
+                changes.append(f"CH{i + 1} {k}: {local.get(k)!r} -> {v!r}")
+                local[k] = v
+    return changes
+
+
+class PlatformSync:
+    """Owns the outbox, one Uploader per platform, and the config-sync / cleanup loop."""
+
+    def __init__(self, cfg, log, on_config_change=None):
+        self.cfg, self.log, self.on_config_change = cfg, log, on_config_change
+        self.targets = platform_targets(cfg)
+        self.outbox = None
+        self.uploaders = []
+        self.stop_event = threading.Event()
+        self._counts = (0.0, {})
+        self._warned_count = False
+        if self.targets:
+            path = cfg.get("outbox_path") or "outbox.sqlite3"
+            path = path if os.path.isabs(path) else os.path.join(APP_DIR, path)
+            self.outbox = Outbox(path)
+            self.uploaders = [Uploader(cfg, t, self.outbox, log) for t in self.targets]
+
+    @property
+    def enabled(self):
+        return bool(self.targets)
+
+    def start(self):
+        if not self.enabled:
+            return
+        for u in self.uploaders:
+            u.start()
+        threading.Thread(target=self._maintenance, daemon=True).start()
+        self.log(f"Uploading to {', '.join(t['url'] for t in self.targets)} "
+                 f"(queue: {self.outbox.path})")
+
+    def stop(self):
+        self.stop_event.set()
+        for u in self.uploaders:
+            u.stop()
+
+    def enqueue(self, reading):
+        if not self.outbox:
+            return
+        try:
+            self.outbox.add(reading_to_v1(reading), [t["name"] for t in self.targets])
+        except Exception as e:
+            self.log(f"Could not write to upload queue: {e}")
+            return
+        for u in self.uploaders:
+            u.wake.set()
+
+    def status_text(self):
+        if not self.enabled:
+            return "Cloud: off (set platform_url and platform_api_key in logger_config.json)"
+        t, counts = self._counts
+        if time.monotonic() - t > 2:
+            try:
+                counts = self.outbox.counts()
+            except Exception:
+                pass
+            self._counts = (time.monotonic(), counts)
+        parts = []
+        for u in self.uploaders:
+            s = u.status_text(counts.get(u.key, 0))
+            parts.append(s if len(self.uploaders) == 1 else f"{u.target['url']}: {s}")
+        return "Cloud: " + "   ·   ".join(parts)
+
+    def _request(self, path):
+        t = self.targets[0]
+        req = urllib.request.Request(t["url"] + path, headers={
+            "Authorization": "Bearer " + t["api_key"],
+            "User-Agent": f"masibus-logger/{LOGGER_VERSION}"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def fetch_config(self):
+        return self._request("/api/v1/device/config")
+
+    def sync_config(self):
+        """Pull channel settings from the main platform. Quiet when offline."""
+        try:
+            remote = self.fetch_config()
+        except urllib.error.HTTPError as e:
+            e.close()
+            return None
+        except Exception:
+            return None
+        changes = apply_remote_config(self.cfg, remote)
+        rc = remote.get("channel_count")
+        if rc and rc != channel_count(self.cfg) and not self._warned_count:
+            self._warned_count = True
+            self.log(f"Note: the platform says this scanner has {rc} channels, "
+                     f"the logger is set to {channel_count(self.cfg)}.")
+        if changes:
+            save_config(self.cfg)
+            self.log(f"Channel settings updated from the platform ({len(changes)} change(s)): "
+                     + "; ".join(changes[:6]) + (" ..." if len(changes) > 6 else ""))
+            if self.on_config_change:
+                self.on_config_change()
+        return changes
+
+    def _maintenance(self):
+        next_sync = next_trim = 0.0
+        while not self.stop_event.is_set():
+            now = time.monotonic()
+            if self.cfg.get("config_sync", True) and now >= next_sync:
+                self.sync_config()
+                next_sync = now + max(60, int(self.cfg.get("config_sync_interval_s") or 600))
+            if now >= next_trim:
+                try:
+                    n = self.outbox.trim(self.cfg.get("outbox_max_days") or 30)
+                    if n:
+                        self.log(f"WARNING: upload queue full - dropped {n} reading(s) older than "
+                                 f"{self.cfg.get('outbox_max_days') or 30} days")
+                except Exception as e:
+                    self.log(f"Queue cleanup failed: {e}")
+                next_trim = now + 3600
+            self.stop_event.wait(5)
+
+
+# ---- CSV backfill (--upload-csv) ----
+_CSV_STATUS = {"OPEN": "OPEN", "OVER": "OVER", "UNDER": "UNDER", "SKIP": "SKIP", "BAD": "BAD",
+               "RESERVED": "BAD", "OFF": "DISABLED", "DISABLED": "DISABLED"}
+
+
+def map_csv_columns(cols, cfg):
+    """Work out which channel number each CSV column is. Tries, in order: the channel
+    names in logger_config.json, a "CHnn" prefix, then the enabled channels in order."""
+    labels = {}
+    for i, c in enumerate(cfg["channels"][:NUM_CH]):
+        name = str(c.get("name", ""))
+        labels.setdefault(f"{name} ({c['unit']})" if c.get("unit") else name, i + 1)
+        labels.setdefault(name, i + 1)
+    out = []
+    for col in cols:
+        ch = labels.get(col)
+        if ch is None:
+            m = re.match(r"^CH0?(\d{1,2})\b", col, re.I)
+            ch = int(m.group(1)) if m and 1 <= int(m.group(1)) <= NUM_CH else None
+        out.append(ch)
+    if all(out) and len(set(out)) == len(out):
+        return out
+    n = channel_count(cfg)
+    enabled = [i + 1 for i, c in enumerate(cfg["channels"][:n]) if c.get("enabled", True)]
+    if len(cols) == len(enabled):
+        return enabled
+    if len(cols) == n:
+        return list(range(1, n + 1))
+    raise ValueError(f"cannot tell which channel each column is ({len(cols)} columns: "
+                     f"{', '.join(cols[:4])} ...). Use --csv-channels, e.g. --csv-channels 1,2,5")
+
+
+def _csv_cell(raw):
+    raw = (raw or "").strip()
+    if raw == "":
+        return None, "BAD"
+    try:
+        v = float(raw)
+        return (v, "OK") if math.isfinite(v) else (None, "BAD")
+    except ValueError:
+        return None, _CSV_STATUS.get(raw.upper(), "BAD")
+
+
+def parse_logger_csv(path, cfg, ch_map=None):
+    """Yield schema-1 readings from one of the logger's daily CSV files.
+    Date/Time in the file are local time; the PC's UTC offset is added."""
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        rd = csv.reader(f)
+        hdr = next(rd, None)
+        if not hdr or len(hdr) < 3 or hdr[0].strip() != "Date":
+            raise ValueError(f"{path}: not a logger CSV (first row must start with Date,Time)")
+        cols = hdr[2:]
+        has_amb = bool(cols) and cols[-1].strip() == "Ambient"
+        if has_amb:
+            cols = cols[:-1]
+        mapping = list(ch_map) if ch_map else map_csv_columns(cols, cfg)
+        if len(mapping) != len(cols):
+            raise ValueError(f"{path}: {len(cols)} channel columns but {len(mapping)} channels given")
+        for r in rd:
+            if len(r) < 2 or not r[0].strip():
+                continue
+            try:
+                t = datetime.strptime(f"{r[0].strip()} {r[1].strip()}", "%Y-%m-%d %H:%M:%S").astimezone()
+            except ValueError:
+                continue
+            chans = []
+            for i, ch in enumerate(mapping):
+                v, st = _csv_cell(r[2 + i] if 2 + i < len(r) else "")
+                chans.append({"ch": ch, "value": v, "status": st})
+            chans.sort(key=lambda c: c["ch"])
+            amb = None
+            if has_amb and len(r) > 2 + len(cols):
+                v, st = _csv_cell(r[2 + len(cols)])
+                amb = v if st == "OK" else None
+            yield {"ts": iso_offset(t), "ambient": amb, "channels": chans}
+
+
+def expand_paths(patterns):
+    out = []
+    for p in patterns:
+        hits = glob.glob(p)
+        out += hits if hits else [p]
+    return sorted(dict.fromkeys(out))
+
+
+def upload_csv(cfg, patterns, log=print, ch_map=None):
+    """Queue old CSV logs and upload them now. Safe to run again: duplicates are ignored."""
+    sync = PlatformSync(cfg, log)
+    if not sync.enabled:
+        log("Set platform_url and platform_api_key in logger_config.json first.")
+        return 2
+    names = [t["name"] for t in sync.targets]
+    queued = 0
+    for path in expand_paths(patterns):
+        n = 0
+        batch = []
+        try:
+            for reading in parse_logger_csv(path, cfg, ch_map):
+                batch.append(reading)
+                if len(batch) >= 2000:
+                    queued += sync.outbox.add_many(batch, names)
+                    n += len(batch)
+                    batch = []
+            queued += sync.outbox.add_many(batch, names)
+            n += len(batch)
+        except (OSError, ValueError) as e:
+            log(f"Skipped {path}: {e}")
+            continue
+        log(f"{path}: {n} readings")
+    log(f"Queued {queued} new reading(s). Uploading ...")
+    code = 0
+    for u in sync.uploaders:
+        u.batch = 500
+        last = 0.0
+        while True:
+            result, wait = u.upload_once()
+            if result == "empty":
+                break
+            if result == "stopped":
+                code = 1
+                break
+            if result == "retry" and wait:
+                time.sleep(wait)
+            if time.monotonic() - last > 5:
+                last = time.monotonic()
+                log(f"  {u.target['url']}: {sync.outbox.count(u.key):,} left")
+        if result == "empty":
+            log(f"  {u.target['url']}: all uploaded")
+    sync.outbox.close()
+    return code
+
+
+def check_platform(cfg, log=print):
+    sync = PlatformSync(cfg, log)
+    if not sync.enabled:
+        log("Set platform_url and platform_api_key in logger_config.json first.")
+        return 2
+    try:
+        remote = sync.fetch_config()
+    except urllib.error.HTTPError as e:
+        log(f"Platform answered HTTP {e.code}" + (" - API key rejected" if e.code in (401, 403) else ""))
+        return 1
+    except Exception as e:
+        log(f"Cannot reach {sync.targets[0]['url']}: {getattr(e, 'reason', e)}")
+        return 1
+    log(f"OK: connected as device '{remote.get('device_name')}' at site "
+        f"'{remote.get('site_name')}' ({remote.get('channel_count')} channels, "
+        f"time zone {remote.get('timezone')}). Queue: {sync.outbox.count():,} waiting.")
+    return 0
+
+
 def export_xlsx(csv_paths, out_path):
     """Combine one or more daily CSV logs into a formatted Excel workbook.
     Sheet 'Data' has all rows (numbers stay numbers, fault codes stay text).
@@ -517,9 +1161,10 @@ def export_xlsx(csv_paths, out_path):
 # Polling worker
 # --------------------------------------------------------------------------
 class Poller(threading.Thread):
-    def __init__(self, cfg, on_reading, on_error, log):
+    def __init__(self, cfg, on_reading, on_error, log, sync=None):
         super().__init__(daemon=True)
         self.cfg, self.on_reading, self.on_error, self.log = cfg, on_reading, on_error, log
+        self.sync = sync  # PlatformSync: queues every reading for upload
         self.stop_event = threading.Event()
         self.logging_enabled = True
         self.csv = CsvLogger(cfg)
@@ -554,6 +1199,8 @@ class Poller(threading.Thread):
                 LATEST["data"] = payload
                 if self.logging_enabled:
                     self.csv.write(reading)
+                if self.sync:
+                    self.sync.enqueue(reading)
                 if self.cfg.get("http_post_url"):
                     self.http.submit(payload)
                 self.on_reading(reading)
@@ -585,14 +1232,24 @@ def run_console(cfg):
                 parts.append(f"{c['name']}={v}")
         print(f"{r['time']:%H:%M:%S}  " + "  ".join(parts))
 
-    p = Poller(cfg, show, lambda e: print(f"{datetime.now():%H:%M:%S}  ERROR: {e}"), print)
+    def log(msg):
+        print(f"{datetime.now():%H:%M:%S}  {msg}")
+
+    sync = PlatformSync(cfg, log)
+    sync.start()
+    p = Poller(cfg, show, lambda e: log(f"ERROR: {e}"), log, sync=sync)
     p.start()
+    last_status = 0.0
     try:
         while p.is_alive():
             time.sleep(0.5)
+            if time.monotonic() - last_status > 60:
+                last_status = time.monotonic()
+                log(sync.status_text())
     except KeyboardInterrupt:
         p.stop()
         p.join(3)
+        sync.stop()
 
 
 # --------------------------------------------------------------------------
@@ -606,7 +1263,7 @@ def run_gui(cfg):
     root.title("Masibus 16/24-Channel Scanner Logger")
     root.geometry("1180x720")
     events = queue.Queue()
-    state = {"poller": None, "detect_stop": None}
+    state = {"poller": None, "detect_stop": None, "ticks": 0}
 
     # ---- settings bar ----
     bar = ttk.Frame(root, padding=6)
@@ -699,7 +1356,10 @@ def run_gui(cfg):
     bottom.pack(fill="x")
     v_amb = tk.StringVar(value="Ambient: --")
     v_file = tk.StringVar(value="")
+    v_cloud = tk.StringVar(value="")
     ttk.Label(bottom, textvariable=v_amb).pack(side="left")
+    lbl_cloud = ttk.Label(bottom, textvariable=v_cloud)
+    lbl_cloud.pack(side="left", padx=20)
     ttk.Label(bottom, textvariable=v_file, foreground="#555").pack(side="right")
     logbox = tk.Text(root, height=6, bg="#111", fg="#9c9", font=("Consolas", 9))
     logbox.pack(fill="x", padx=6, pady=(0, 6))
@@ -722,7 +1382,7 @@ def run_gui(cfg):
         if not apply_settings():
             return
         p = Poller(cfg, lambda r: events.put(("reading", r)),
-                   lambda e: events.put(("error", e)), log)
+                   lambda e: events.put(("error", e)), log, sync=sync)
         p.logging_enabled = v_log.get()
         state["poller"] = p
         p.start()
@@ -838,6 +1498,10 @@ def run_gui(cfg):
                 for f, *_ in tiles:
                     f.configure(highlightbackground="#777")
                 log(f"ERROR: {data}")
+            elif kind == "config":  # channel names etc. changed on the platform
+                for i, (f, name, val, unit) in enumerate(tiles):
+                    name.configure(text=f"{i + 1}. {cfg['channels'][i]['name']}")
+                    unit.configure(text=cfg["channels"][i].get("unit", ""))
             elif kind == "detected":
                 b_detect.configure(state="normal")
                 b_start.configure(state="normal")
@@ -849,15 +1513,24 @@ def run_gui(cfg):
                     v_status.set("Scanner found. Settings saved. Press Start.")
                 else:
                     v_status.set("Scanner not found. See log below.")
+        state["ticks"] += 1
+        if state["ticks"] % 5 == 1:  # about once a second
+            text = sync.status_text()
+            v_cloud.set(text)
+            bad = ("rejected" in text or "offline" in text or "error" in text) and sync.enabled
+            lbl_cloud.configure(foreground="#c62828" if bad else ("#2e7d32" if sync.enabled else "#777"))
         root.after(200, pump)
 
     if int(cfg.get("api_server_port") or 0) > 0:
         start_api_server(int(cfg["api_server_port"]), log)
     log(f"Config file: {CONFIG_PATH}  (edit channel names/units/decimals there)")
+    sync = PlatformSync(cfg, log, on_config_change=lambda: events.put(("config", None)))
+    sync.start()
     pump()
 
     def on_close():
         stop()
+        sync.stop()
         root.destroy()
     root.protocol("WM_DELETE_WINDOW", on_close)
     root.mainloop()
@@ -873,6 +1546,13 @@ def main():
     ap.add_argument("--export-xlsx", nargs="+", metavar="CSV",
                     help="convert CSV log(s) to Excel, e.g. --export-xlsx logs\\scanner_2026-12-10.csv")
     ap.add_argument("-o", "--output", help="output .xlsx path for --export-xlsx")
+    ap.add_argument("--upload-csv", nargs="+", metavar="CSV",
+                    help="upload old CSV logs to the platform, e.g. --upload-csv logs\\scanner_2026-12-*.csv")
+    ap.add_argument("--csv-channels", metavar="LIST",
+                    help="channel number of each CSV column for --upload-csv, e.g. 1,2,3,5")
+    ap.add_argument("--check-platform", action="store_true",
+                    help="test platform_url and platform_api_key, then exit")
+    ap.add_argument("--version", action="version", version=f"masibus_logger {LOGGER_VERSION}")
     args = ap.parse_args()
 
     global CONFIG_PATH
@@ -890,6 +1570,18 @@ def main():
         n = export_xlsx(args.export_xlsx, out)
         print(f"Saved {n} rows to {out}")
         return
+
+    if args.check_platform:
+        sys.exit(check_platform(cfg))
+
+    if args.upload_csv:
+        ch_map = None
+        if args.csv_channels:
+            try:
+                ch_map = [int(x) for x in args.csv_channels.split(",") if x.strip()]
+            except ValueError:
+                ap.error("--csv-channels must be numbers separated by commas")
+        sys.exit(upload_csv(cfg, args.upload_csv, ch_map=ch_map))
 
     if args.detect:
         res = auto_detect(cfg["port"])

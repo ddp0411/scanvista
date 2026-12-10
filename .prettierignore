@@ -1,0 +1,7 @@
+node_modules
+.next
+pnpm-lock.yaml
+src/db/migrations
+src/components/ui
+logger
+docs/SPEC.md

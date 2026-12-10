@@ -1,0 +1,175 @@
+{
+  "port": "COM3",
+  "baud": 19200,
+  "parity": "Odd, 1 stop bit",
+  "slave_id": 1,
+  "channel_count": 24,
+  "input_type": "PT100 (RTD)",
+  "interval_s": 5,
+  "timeout_s": 0.5,
+  "data_mode": "float",
+  "float_word_order": "auto",
+  "log_folder": "logs",
+  "read_ambient": true,
+  "channels": [
+    {
+      "name": "CH01",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH02",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH03",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH04",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH05",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH06",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH07",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH08",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH09",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH10",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH11",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH12",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH13",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH14",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH15",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH16",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH17",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH18",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH19",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH20",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH21",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH22",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH23",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    },
+    {
+      "name": "CH24",
+      "unit": "°C",
+      "decimals": 1,
+      "enabled": true
+    }
+  ],
+  "http_post_url": "",
+  "http_headers": {
+    "Content-Type": "application/json"
+  },
+  "api_server_port": 0,
+  "device_name": "Scanner 1",
+  "platform_url": "http://localhost:3000",
+  "platform_api_key": "sv_live_PASTE_THE_KEY_FROM_SCANVISTA_HERE",
+  "upload_enabled": true,
+  "upload_batch_size": 200,
+  "outbox_path": "outbox.sqlite3",
+  "outbox_max_days": 30,
+  "config_sync": true,
+  "config_sync_interval_s": 600,
+  "extra_platforms": []
+}
