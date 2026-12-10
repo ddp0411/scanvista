@@ -16,7 +16,9 @@
     "db:seed": "tsx src/db/seed.ts",
     "db:up": "docker compose -f docker-compose.dev.yml up -d",
     "simulate": "tsx scripts/simulate-logger.ts",
-    "dev:key": "tsx scripts/dev-key.ts"
+    "dev:key": "tsx scripts/dev-key.ts",
+    "test:logger": "python -m unittest discover -s logger/tests",
+    "check": "pnpm lint && pnpm typecheck && pnpm test"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.108.7",

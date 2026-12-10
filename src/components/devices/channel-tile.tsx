@@ -38,6 +38,7 @@ export function ChannelTile({
       href={href}
       title={`${s.label}${ch.lowLimit != null ? ` · low ${ch.lowLimit}` : ""}${ch.highLimit != null ? ` · high ${ch.highLimit}` : ""}`}
       data-state={state}
+      data-testid="channel-tile"
       data-ch={ch.chNo}
       className={cn(
         "group relative flex min-h-[104px] flex-col rounded-lg border-2 bg-card p-2.5 transition-colors hover:border-primary/60",
