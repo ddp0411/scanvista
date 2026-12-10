@@ -1,0 +1,104 @@
+# ScanVista production stack.
+#   Local (plant laptop):  docker compose --profile local up -d      -> http://<laptop-ip>:3000
+#   Cloud (VPS + HTTPS):   docker compose --profile cloud up -d      -> https://$DOMAIN
+# Settings come from .env (copy .env.example).
+name: scanvista
+
+x-db-env: &db-env
+  PGHOST: db
+  PGUSER: scanvista
+  PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+  PGDATABASE: scanvista
+
+services:
+  db:
+    image: timescale/timescaledb:latest-pg17
+    profiles: ["local", "cloud"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: scanvista
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: scanvista
+      TIMESCALEDB_TELEMETRY: "off"
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scanvista -d scanvista"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  app:
+    build: .
+    image: scanvista-app:latest
+    profiles: ["local", "cloud"]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://scanvista:${POSTGRES_PASSWORD}@db:5432/scanvista
+      DATA_DIR: /app/data
+      TZ: ${TZ:-Asia/Kolkata}
+    volumes:
+      - ./data:/app/data
+    ports:
+      # Local: open to the plant LAN. Cloud: set APP_BIND=127.0.0.1 so only Caddy can reach it.
+      - "${APP_BIND:-0.0.0.0}:${APP_PORT:-3000}:3000"
+
+  backup:
+    # Same image as the database, so pg_dump matches the server version.
+    image: timescale/timescaledb:latest-pg17
+    profiles: ["local", "cloud"]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/scripts/backup-loop.sh"]
+    environment:
+      <<: *db-env
+      TZ: ${TZ:-Asia/Kolkata}
+      BACKUP_TIME: ${BACKUP_TIME:-02:00}
+      BACKUP_KEEP_DAILY: ${BACKUP_KEEP_DAILY:-30}
+      BACKUP_KEEP_WEEKLY: ${BACKUP_KEEP_WEEKLY:-8}
+    volumes:
+      - ./backups:/backups
+      - ./scripts:/scripts:ro
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["cloud"]
+    restart: unless-stopped
+    depends_on: [app]
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env for the cloud profile}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+  offsite:
+    # Copies ./backups to an rclone remote (e.g. an encrypted "crypt" remote on Backblaze B2) every night.
+    image: rclone/rclone:latest
+    profiles: ["cloud"]
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/scripts/offsite-loop.sh"]
+    environment:
+      RCLONE_REMOTE: ${RCLONE_REMOTE:-}
+      OFFSITE_TIME: ${OFFSITE_TIME:-03:00}
+      TZ: ${TZ:-Asia/Kolkata}
+    volumes:
+      - ./backups:/backups:ro
+      - ./scripts:/scripts:ro
+      - ./rclone:/config/rclone
+
+volumes:
+  dbdata:
+  caddy_data:
+  caddy_config:

@@ -1,6 +1,7 @@
 # Development database only (PostgreSQL 17 + TimescaleDB) and a local SMTP catcher.
 #   docker compose -f docker-compose.dev.yml up -d
 # Postgres: localhost:5433  |  Mailpit UI: http://localhost:8025 (SMTP on 1025)
+name: scanvista-dev
 services:
   db:
     image: timescale/timescaledb:latest-pg17
@@ -21,3 +22,4 @@ services:
     ports: ["1025:1025", "8025:8025"]
 volumes:
   devdb:
+    name: scanvista_devdb  # keep the original volume name
